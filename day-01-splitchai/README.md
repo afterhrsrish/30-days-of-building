@@ -10,12 +10,4 @@ A single-page, mobile-first hostel expense splitter with zero backend. All data 
 - **UPI & WhatsApp**: Each settlement row includes a `upi://pay` **Pay via UPI** deep link and **Copy Link** button, plus a **Copy WhatsApp Summary** button for group chats.
 - **Demo Controls**: Load realistic sample hostel splits with one click or reset all data with confirmation.
 
-## How to Run
-
-Open `index.html` directly in any browser, or serve the folder locally:
-
-```bash
-python3 -m http.server 8765
-```
-
-Then visit `http://localhost:8765`.
+**Live Demo:** https://splitchai-psi.vercel.app/
