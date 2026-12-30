@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 import requests
+from fpdf import FPDF
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
@@ -15,6 +16,7 @@ OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_MODEL = "llama3.2:3b"
 MAX_PROMPT_CHARS = 24000
 MIN_EXTRACTED_CHARS = 50
+TERM_WIDTH = 72
 
 STOPWORDS = {
     "a", "about", "above", "after", "again", "against", "all", "am", "an",
@@ -36,6 +38,16 @@ STOPWORDS = {
 
 class ScannedPDFError(ValueError):
     """Raised when a PDF appears to be scanned or image-only."""
+
+
+class StudyNotesPDF(FPDF):
+    """Clean PDF layout for cheat sheets and practice quizzes."""
+
+    def footer(self) -> None:
+        self.set_y(-13)
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(130, 130, 130)
+        self.cell(0, 10, f"Page {self.page_no()}", align="C")
 
 
 def extract_text_from_pdf(pdf_path: Path) -> tuple[str, int]:
@@ -179,6 +191,182 @@ def offline_extractive_summary(text: str, source_name: str) -> str:
     return "\n\n".join(sections)
 
 
+def _strip_inline_markdown(text: str) -> str:
+    """Remove inline Markdown formatting markers such as **, *, and backticks."""
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    cleaned = re.sub(r"__([^_]+?)__", r"\1", cleaned)
+    cleaned = re.sub(r"(?<!\w)\*(.+?)\*(?!\w)", r"\1", cleaned)
+    cleaned = re.sub(r"`(.+?)`", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _sanitize_pdf_text(text: str) -> str:
+    """Normalize Unicode punctuation to Latin-1 safe characters for built-in PDF fonts."""
+    replacements = {
+        "\u2014": "--",
+        "\u2013": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2022": "-",
+        "\u2026": "...",
+        "\u00a0": " ",
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    return text.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def save_as_pdf(markdown_output: str, out_path: Path) -> None:
+    """Render structured summary Markdown into a clean, formatted PDF using fpdf2."""
+    pdf = StudyNotesPDF()
+    pdf.set_margins(16, 16, 16)
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.add_page()
+
+    usable_width = pdf.w - pdf.l_margin - pdf.r_margin
+
+    for raw_line in markdown_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            pdf.ln(2.5)
+            continue
+
+        if line == "---":
+            pdf.ln(3)
+            y = pdf.get_y()
+            pdf.set_draw_color(190, 195, 205)
+            pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
+            pdf.ln(5)
+            continue
+
+        if line.startswith("# "):
+            title = _sanitize_pdf_text(_strip_inline_markdown(line[2:]))
+            pdf.set_font("Helvetica", "B", 17)
+            pdf.set_text_color(24, 34, 56)
+            pdf.multi_cell(usable_width, 8.5, title)
+            pdf.ln(1)
+            continue
+
+        if line.startswith("## "):
+            heading = _sanitize_pdf_text(_strip_inline_markdown(line[3:]))
+            pdf.ln(2)
+            pdf.set_font("Helvetica", "B", 13)
+            pdf.set_text_color(35, 72, 130)
+            pdf.multi_cell(usable_width, 7, heading)
+            y = pdf.get_y() + 0.5
+            pdf.set_draw_color(210, 220, 235)
+            pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
+            pdf.ln(3)
+            continue
+
+        if line.startswith("### "):
+            subheading = _sanitize_pdf_text(_strip_inline_markdown(line[4:]))
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.set_text_color(50, 60, 75)
+            pdf.multi_cell(usable_width, 6, subheading)
+            pdf.ln(1)
+            continue
+
+        if line.startswith("*") and line.endswith("*") and not line.startswith("**"):
+            subtitle = _sanitize_pdf_text(_strip_inline_markdown(line))
+            pdf.set_font("Helvetica", "I", 9.5)
+            pdf.set_text_color(110, 115, 125)
+            pdf.multi_cell(usable_width, 5.5, subtitle)
+            pdf.ln(2)
+            continue
+
+        bullet_match = re.match(r"^[-*]\s+(.*)$", line)
+        if bullet_match:
+            body = _sanitize_pdf_text(_strip_inline_markdown(bullet_match.group(1)))
+            pdf.set_font("Helvetica", "", 10.5)
+            pdf.set_text_color(35, 35, 40)
+            pdf.set_x(pdf.l_margin + 3)
+            pdf.cell(5, 5.8, "-")
+            pdf.set_x(pdf.l_margin + 8)
+            pdf.multi_cell(usable_width - 8, 5.8, body)
+            pdf.ln(1.2)
+            continue
+
+        numbered_match = re.match(r"^(\d+\.)\s+(.*)$", line)
+        if numbered_match:
+            num_label = _sanitize_pdf_text(numbered_match.group(1))
+            body = _sanitize_pdf_text(_strip_inline_markdown(numbered_match.group(2)))
+            pdf.set_font("Helvetica", "B", 10.5)
+            pdf.set_text_color(35, 72, 130)
+            pdf.set_x(pdf.l_margin + 2)
+            pdf.cell(8, 5.8, num_label)
+            pdf.set_font("Helvetica", "", 10.5)
+            pdf.set_text_color(35, 35, 40)
+            pdf.set_x(pdf.l_margin + 10)
+            pdf.multi_cell(usable_width - 10, 5.8, body)
+            pdf.ln(1.5)
+            continue
+
+        paragraph = _sanitize_pdf_text(_strip_inline_markdown(line))
+        pdf.set_font("Helvetica", "", 10.5)
+        pdf.set_text_color(35, 35, 40)
+        pdf.multi_cell(usable_width, 5.8, paragraph)
+        pdf.ln(1.2)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf.output(str(out_path))
+
+
+def format_terminal_output(markdown_output: str) -> str:
+    """Format the summary with crisp spacing and dividers for terminal display."""
+    lines_out: list[str] = []
+    heavy_rule = "═" * TERM_WIDTH
+    light_rule = "─" * TERM_WIDTH
+
+    for raw_line in markdown_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if line == "---":
+            lines_out.extend(["", heavy_rule])
+            continue
+
+        if line.startswith("# "):
+            title = _strip_inline_markdown(line[2:])
+            lines_out.extend([heavy_rule, f"  {title}", heavy_rule])
+            continue
+
+        if line.startswith("## "):
+            heading = _strip_inline_markdown(line[3:])
+            lines_out.extend(["", heading, light_rule])
+            continue
+
+        if line.startswith("### "):
+            subheading = _strip_inline_markdown(line[4:])
+            lines_out.extend(["", subheading])
+            continue
+
+        if line.startswith("*") and line.endswith("*") and not line.startswith("**"):
+            subtitle = _strip_inline_markdown(line)
+            lines_out.append(f"  {subtitle}")
+            continue
+
+        bullet_match = re.match(r"^[-*]\s+(.*)$", line)
+        if bullet_match:
+            body = _strip_inline_markdown(bullet_match.group(1))
+            lines_out.append(f"  • {body}")
+            continue
+
+        numbered_match = re.match(r"^(\d+\.)\s+(.*)$", line)
+        if numbered_match:
+            num_label, body = numbered_match.group(1), _strip_inline_markdown(numbered_match.group(2))
+            lines_out.append(f"  {num_label} {body}")
+            continue
+
+        lines_out.append(_strip_inline_markdown(line))
+
+    lines_out.append(heavy_rule)
+    return "\n".join(lines_out)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -194,7 +382,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out",
         type=Path,
         default=None,
-        help="Optional path to save the generated Markdown output.",
+        help="Optional path to save output (.md for Markdown, .pdf for formatted PDF).",
     )
     return parser.parse_args(argv)
 
@@ -232,12 +420,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         markdown_output = offline_extractive_summary(text, pdf_path.name)
 
-    print(markdown_output)
+    print()
+    print(format_terminal_output(markdown_output))
+    print()
 
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(markdown_output + "\n", encoding="utf-8")
-        print(f"\nSaved Markdown summary to {args.out}", file=sys.stderr)
+        if args.out.suffix.lower() == ".pdf":
+            save_as_pdf(markdown_output, args.out)
+            print(f"Saved PDF summary to {args.out}", file=sys.stderr)
+        else:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(markdown_output + "\n", encoding="utf-8")
+            print(f"Saved Markdown summary to {args.out}", file=sys.stderr)
 
     return 0
 

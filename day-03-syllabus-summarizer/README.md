@@ -55,3 +55,9 @@ Save the generated cheat sheet and quiz as a Markdown file:
 ```bash
 python3 summarizer.py path/to/syllabus.pdf --out syllabus_notes.md
 ```
+
+Export as a clean, formatted PDF:
+
+```bash
+python3 summarizer.py path/to/syllabus.pdf --out notes.pdf
+```
